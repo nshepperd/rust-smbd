@@ -4,7 +4,6 @@
 /deploy/arch/pkg/
 /deploy/arch/rust-smbd/
 /deploy/arch/*.pkg.tar.*
-Cargo.lock
 *.swp
 *.swo
 .DS_Store

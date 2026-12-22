@@ -1,6 +1,6 @@
 # Maintainer: Emily Shepperd <nshepperd@gmail.com>
 pkgname=rust-smbd
-pkgver=0.1.0
+pkgver=0.1.0.r4.8324db2
 pkgrel=1
 pkgdesc='Formally verified (Verus) minimal SMB 3.1.1 file server'
 arch=('x86_64' 'aarch64')
@@ -19,18 +19,25 @@ pkgver() {
     printf "0.1.0.r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
 }
 
+prepare() {
+    cd "$srcdir/rust-smbd"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc --print host-tuple 2>/dev/null || rustc -vV | sed -n 's/host: //p')" \
+        || cargo fetch --locked --offline
+}
+
 build() {
     cd "$srcdir/rust-smbd"
     export RUSTUP_TOOLCHAIN=stable
     export CARGO_TARGET_DIR=target
-    cargo build --release --bin rust-smbd
+    cargo build --frozen --release --bin rust-smbd
 }
 
 check() {
     cd "$srcdir/rust-smbd"
     export RUSTUP_TOOLCHAIN=stable
     export CARGO_TARGET_DIR=target
-    cargo test --release
+    cargo test --frozen --release
 }
 
 package() {
