@@ -151,6 +151,7 @@ fn check_peer_allowed(cfg: &RuntimeConfig, peer: SocketAddr) -> bool {
 struct SessionCrypto {
     preauth: PreauthHash,
     challenge: [u8; 8],
+    use_spnego: bool,
     mech_types_der: Option<Vec<u8>>,
     keys: Option<SessionKeys>,
     is_guest: bool,
@@ -883,25 +884,35 @@ impl Connection {
                     challenge,
                     now_filetime(),
                 );
-                let spnego_chal = wrap_spnego_challenge(&ntlm_chal);
+                let use_spnego = !req.security_buffer.starts_with(b"NTLMSSP\0");
+                let sec_out = if use_spnego {
+                    wrap_spnego_challenge(&ntlm_chal)
+                } else {
+                    ntlm_chal
+                };
 
-                let mut body = Vec::with_capacity(8 + spnego_chal.len());
+                let mut body = Vec::with_capacity(8 + sec_out.len());
                 body.extend_from_slice(&9u16.to_le_bytes()); // StructureSize
                 body.extend_from_slice(&0u16.to_le_bytes()); // SessionFlags
                 body.extend_from_slice(&72u16.to_le_bytes()); // SecurityBufferOffset (64 + 8)
-                body.extend_from_slice(&(spnego_chal.len() as u16).to_le_bytes());
-                body.extend_from_slice(&spnego_chal);
+                body.extend_from_slice(&(sec_out.len() as u16).to_le_bytes());
+                body.extend_from_slice(&sec_out);
 
                 let resp = build_pdu(hdr, STATUS_MORE_PROCESSING_REQUIRED, credits, sid, 0, &body);
                 preauth.update(&resp);
 
-                let mech_types_der = extract_spnego_mech_types(&req.security_buffer);
+                let mech_types_der = if use_spnego {
+                    extract_spnego_mech_types(&req.security_buffer)
+                } else {
+                    None
+                };
 
                 self.sessions_crypto.insert(
                     sid,
                     SessionCrypto {
                         preauth,
                         challenge,
+                        use_spnego,
                         mech_types_der,
                         keys: None,
                         is_guest: false,
@@ -913,16 +924,22 @@ impl Connection {
             3 => {
                 // NTLMSSP_AUTHENTICATE -> verify NTLMv2 or Guest.
                 let sid = hdr.session_id;
-                let (challenge, mut preauth, mech_types_der) = match self.sessions_crypto.get(&sid) {
-                    Some(sc) => (sc.challenge, sc.preauth.clone(), sc.mech_types_der.clone()),
-                    None => {
-                        return (
-                            build_error_pdu(hdr, STATUS_USER_SESSION_DELETED, sid, credits),
-                            None,
-                            false,
-                        )
-                    }
-                };
+                let (challenge, mut preauth, use_spnego, mech_types_der) =
+                    match self.sessions_crypto.get(&sid) {
+                        Some(sc) => (
+                            sc.challenge,
+                            sc.preauth.clone(),
+                            sc.use_spnego,
+                            sc.mech_types_der.clone(),
+                        ),
+                        None => {
+                            return (
+                                build_error_pdu(hdr, STATUS_USER_SESSION_DELETED, sid, credits),
+                                None,
+                                false,
+                            )
+                        }
+                    };
                 preauth.update(cmd_bytes);
 
                 let guest_allowed = self.server.config.any_guest_enabled();
@@ -956,10 +973,14 @@ impl Connection {
                         key_exch,
                     } => {
                         let keys = derive_smb311_keys(&session_key, &preauth.value);
-                        let mic_opt = mech_types_der
-                            .as_deref()
-                            .map(|mt| compute_ntlm_mech_list_mic(&session_key, mt, key_exch));
-                        let spnego_ok = wrap_spnego_accept_completed(mic_opt.as_ref().map(|m| m.as_slice()));
+                        let sec_ok = if use_spnego {
+                            let mic_opt = mech_types_der
+                                .as_deref()
+                                .map(|mt| compute_ntlm_mech_list_mic(&session_key, mt, key_exch));
+                            wrap_spnego_accept_completed(mic_opt.as_ref().map(|m| m.as_slice()))
+                        } else {
+                            Vec::new()
+                        };
                         let enc = self.server.config.require_encryption;
                         if let Err(e) = self.state.activate_session(
                             sid,
@@ -983,14 +1004,18 @@ impl Connection {
                         let session_flags: u16 = if enc { 0x0004 } else { 0x0000 };
                         body.extend_from_slice(&session_flags.to_le_bytes());
                         body.extend_from_slice(&72u16.to_le_bytes());
-                        body.extend_from_slice(&(spnego_ok.len() as u16).to_le_bytes());
-                        body.extend_from_slice(&spnego_ok);
+                        body.extend_from_slice(&(sec_ok.len() as u16).to_le_bytes());
+                        body.extend_from_slice(&sec_ok);
                         let resp = build_pdu(hdr, STATUS_SUCCESS, credits, sid, 0, &body);
                         // Authenticated SESSION_SETUP final response MUST be signed.
                         (resp, Some(sid), true)
                     }
                     NtlmAuthOutcome::Guest => {
-                        let spnego_ok = wrap_spnego_accept_completed(None);
+                        let sec_ok = if use_spnego {
+                            wrap_spnego_accept_completed(None)
+                        } else {
+                            Vec::new()
+                        };
                         if let Err(e) =
                             self.state
                                 .activate_session(sid, Principal::Guest, false, false)
@@ -1010,8 +1035,8 @@ impl Connection {
                         info!("{}: guest session activated (session {sid})", self.peer);
                         body.extend_from_slice(&0x0001u16.to_le_bytes()); // SMB2_SESSION_FLAG_IS_GUEST
                         body.extend_from_slice(&72u16.to_le_bytes());
-                        body.extend_from_slice(&(spnego_ok.len() as u16).to_le_bytes());
-                        body.extend_from_slice(&spnego_ok);
+                        body.extend_from_slice(&(sec_ok.len() as u16).to_le_bytes());
+                        body.extend_from_slice(&sec_ok);
                         let resp = build_pdu(hdr, STATUS_SUCCESS, credits, sid, 0, &body);
                         (resp, None, false)
                     }
