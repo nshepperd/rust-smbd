@@ -1,5 +1,9 @@
 /target
 /.Trash-*
+/deploy/arch/src/
+/deploy/arch/pkg/
+/deploy/arch/rust-smbd/
+/deploy/arch/*.pkg.tar.*
 Cargo.lock
 *.swp
 *.swo

@@ -1,0 +1,47 @@
+# Maintainer: Emily Shepperd <nshepperd@gmail.com>
+pkgname=rust-smbd
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Formally verified (Verus) minimal SMB 3.1.1 file server'
+arch=('x86_64' 'aarch64')
+url='https://github.com/em/rust-smbd'
+license=('custom')
+depends=('glibc' 'gcc-libs')
+makedepends=('cargo' 'git')
+backup=('etc/rust-smbd/config.toml')
+install=rust-smbd.install
+options=('!lto')
+source=("rust-smbd::git+file://${startdir}/../..")
+sha256sums=('SKIP')
+
+pkgver() {
+    cd "$srcdir/rust-smbd"
+    printf "0.1.0.r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+build() {
+    cd "$srcdir/rust-smbd"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --release --bin rust-smbd
+}
+
+check() {
+    cd "$srcdir/rust-smbd"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo test --release
+}
+
+package() {
+    cd "$srcdir/rust-smbd"
+
+    install -Dm755 target/release/rust-smbd "$pkgdir/usr/bin/rust-smbd"
+    install -Dm644 deploy/rust-smbd.service "$pkgdir/usr/lib/systemd/system/rust-smbd.service"
+
+    install -dm750 "$pkgdir/etc/rust-smbd"
+    install -Dm640 deploy/dantalion.toml "$pkgdir/etc/rust-smbd/config.toml"
+
+    install -Dm644 ARCHITECTURE.md "$pkgdir/usr/share/doc/rust-smbd/ARCHITECTURE.md"
+    install -Dm755 tests/smbclient_e2e.sh "$pkgdir/usr/share/doc/rust-smbd/smbclient_e2e.sh"
+}

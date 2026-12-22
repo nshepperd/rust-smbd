@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 User=em
 Group=data
-ExecStart=/usr/local/bin/rust-smbd serve /etc/rust-smbd/dantalion.toml
+ExecStart=/usr/bin/rust-smbd serve /etc/rust-smbd/config.toml
 Restart=on-failure
 RestartSec=3
 
