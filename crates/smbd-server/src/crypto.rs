@@ -97,16 +97,19 @@ pub fn sign_smb2_message(signing_key: &[u8; 16], msg: &mut [u8]) {
     msg[48..64].copy_from_slice(&sig);
 }
 
-/// Verifies an SMB2 message signature in constant time.
+/// Verifies an SMB2 message signature in constant time without copying the message buffer.
 pub fn verify_smb2_signature(signing_key: &[u8; 16], msg: &[u8]) -> bool {
     if msg.len() < 64 {
         return false;
     }
     let received_sig = &msg[48..64];
-    let mut copy = msg.to_vec();
-    copy[48..64].fill(0);
-    let expected_sig = compute_aes_cmac(signing_key, &copy);
-    bool::from(expected_sig.ct_eq(received_sig))
+    let mut mac =
+        <Aes128Cmac as CmacMac>::new_from_slice(signing_key).expect("AES-128 key is 16 bytes");
+    mac.update(&msg[..48]);
+    mac.update(&[0u8; 16]);
+    mac.update(&msg[64..]);
+    let expected_sig = mac.finalize().into_bytes();
+    bool::from(expected_sig[..].ct_eq(received_sig))
 }
 
 /// Decrypts an SMB 3.1.1 Transform Header message (AES-128-GCM or AES-128-CCM).

@@ -702,6 +702,52 @@ pub fn parse_read_req(buf: &[u8]) -> (res: Result<ReadReq, WireError>)
     })
 }
 
+/// Zero-copy parsed SMB2 WRITE request metadata (MS-SMB2 2.2.21).
+/// Proves `data_offset + data_len <= buf@.len()` so callers can slice `&buf[data_offset..data_offset+data_len]`
+/// directly into `pwrite` without copying megabytes of payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriteReqMeta {
+    pub offset: u64,
+    pub file_id_persistent: u64,
+    pub file_id_volatile: u64,
+    pub flags: u32,
+    pub data_offset: usize,
+    pub data_len: usize,
+}
+
+pub fn parse_write_req_meta(buf: &[u8]) -> (res: Result<WriteReqMeta, WireError>)
+    ensures
+        match res {
+            Ok(w) => w.data_offset + w.data_len <= buf@.len()
+                && w.data_len <= (MAX_SMB_MESSAGE_LEN as usize),
+            Err(_) => true,
+        },
+{
+    if buf.len() < 112 {
+        return Err(WireError::Truncated);
+    }
+    if read_u16_le(buf, 64) != 49 {
+        return Err(WireError::InvalidStructureSize);
+    }
+    let data_offset = read_u16_le(buf, 66) as usize;
+    let data_len = read_u32_le(buf, 68) as usize;
+    if data_len > (MAX_SMB_MESSAGE_LEN as usize) {
+        return Err(WireError::MessageTooLarge);
+    }
+    if data_len > 0 && (data_offset > buf.len() || data_len > buf.len() - data_offset) {
+        return Err(WireError::InvalidOffsetOrLength);
+    }
+    let safe_off = if data_len == 0 { 0 } else { data_offset };
+    Ok(WriteReqMeta {
+        offset: read_u64_le(buf, 72),
+        file_id_persistent: read_u64_le(buf, 80),
+        file_id_volatile: read_u64_le(buf, 88),
+        flags: read_u32_le(buf, 108),
+        data_offset: safe_off,
+        data_len,
+    })
+}
+
 /// Parsed SMB2 WRITE request (MS-SMB2 2.2.21).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WriteReq {

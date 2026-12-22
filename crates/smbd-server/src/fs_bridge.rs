@@ -462,6 +462,22 @@ fn stat_to_meta(st: &libc::stat) -> FileMetadata {
     }
 }
 
+pub fn pread_into(fd: RawFd, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
+    let n = unsafe {
+        libc::pread(
+            fd,
+            dst.as_mut_ptr() as *mut libc::c_void,
+            dst.len(),
+            offset as libc::off_t,
+        )
+    };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(n as usize)
+}
+
+#[allow(dead_code)]
 pub fn pread_at(fd: RawFd, offset: u64, len: usize) -> io::Result<Vec<u8>> {
     let mut buf = vec![0u8; len];
     let n = unsafe {

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,7 +17,7 @@ use smbd_core::wire::{
     encode_netbios_len, parse_close_req, parse_create_req, parse_flush_req, parse_ioctl_req,
     parse_netbios_len, parse_negotiate_req, parse_query_dir_req, parse_query_info_req,
     parse_read_req, parse_session_setup_req, parse_set_info_req, parse_smb2_header,
-    parse_transform_header, parse_tree_connect_req, parse_write_req, serialize_empty_4byte_body,
+    parse_transform_header, parse_tree_connect_req, parse_write_req_meta, serialize_empty_4byte_body,
     serialize_error_body, serialize_set_info_body, serialize_smb2_header, Smb2Header,
 };
 use smbd_core::{
@@ -45,7 +45,7 @@ use crate::crypto::{
     SessionKeys, CIPHER_AES_128_CCM, CIPHER_AES_128_GCM,
 };
 use crate::fs_bridge::{
-    fstat_meta, fsync_fd, ftruncate_fd, futimens_fd, list_directory, now_filetime, pread_at,
+    fstat_meta, fsync_fd, ftruncate_fd, futimens_fd, list_directory, now_filetime, pread_into,
     pwrite_at, DirEntryMeta, FileMetadata, ShareFs, FILE_DELETE_ON_CLOSE,
 };
 
@@ -284,9 +284,7 @@ impl Connection {
             }
 
             let nb_out = encode_netbios_len(final_frame.len() as u32);
-            self.stream.write_all(&nb_out)?;
-            self.stream.write_all(&final_frame)?;
-            self.stream.flush()?;
+            write_all_vectored(&mut self.stream, &nb_out, &final_frame)?;
         }
     }
 
@@ -391,6 +389,23 @@ impl Connection {
                 break;
             }
             offset += next_cmd;
+        }
+
+        // Fast path for single (non-compound) response: avoid copying the entire buffer.
+        if responses.len() == 1 {
+            let (mut pdu, sign_sid, should_sign) = responses.pop().unwrap();
+            if should_sign {
+                if let Some(sid) = sign_sid {
+                    if let Some(keys) = self.sessions_crypto.get(&sid).and_then(|s| s.keys.as_ref()) {
+                        sign_smb2_message(&keys.signing_key, &mut pdu);
+                    }
+                }
+            }
+            if pdu.len() > MAX_SMB_MESSAGE_LEN as usize {
+                warn!("{}: response exceeded MAX_SMB_MESSAGE_LEN", self.peer);
+                return Ok((Vec::new(), logged_off));
+            }
+            return Ok((pdu, logged_off));
         }
 
         // Assemble compound response with 8-byte alignment and per-PDU signatures.
@@ -784,9 +799,10 @@ impl Connection {
         body.extend_from_slice(&self.server.server_guid);
         // Capabilities: LARGE_MTU (0x04) | ENCRYPTION (0x40)
         body.extend_from_slice(&0x0000_0044u32.to_le_bytes());
-        body.extend_from_slice(&(1024u32 * 1024).to_le_bytes()); // MaxTransactSize (1 MiB)
-        body.extend_from_slice(&(1024u32 * 1024).to_le_bytes()); // MaxReadSize (1 MiB)
-        body.extend_from_slice(&(1024u32 * 1024).to_le_bytes()); // MaxWriteSize (1 MiB)
+        // Advertise 4 MiB MaxTransact/MaxRead/MaxWrite (leaves headroom under 8 MiB MAX_SMB_MESSAGE_LEN).
+        body.extend_from_slice(&(4u32 * 1024 * 1024).to_le_bytes()); // MaxTransactSize (4 MiB)
+        body.extend_from_slice(&(4u32 * 1024 * 1024).to_le_bytes()); // MaxReadSize (4 MiB)
+        body.extend_from_slice(&(4u32 * 1024 * 1024).to_le_bytes()); // MaxWriteSize (4 MiB)
         let now = now_filetime();
         body.extend_from_slice(&now.to_le_bytes()); // SystemTime
         body.extend_from_slice(&now.to_le_bytes()); // ServerStartTime
@@ -1376,23 +1392,41 @@ impl Connection {
             Some(f) => f,
             None => return build_error_pdu(hdr, STATUS_INVALID_HANDLE, hdr.session_id, credits),
         };
-        let data = match pread_at(fd_state.fd.as_raw_fd(), req.offset, req.length as usize) {
-            Ok(d) => d,
+        let read_len = (req.length as usize).min(4 * 1024 * 1024);
+        // Zero-copy READ response: allocate one buffer [64-byte SMB2 header | 16-byte READ body | data]
+        // and pread directly into the payload slice without intermediate copies.
+        let resp_hdr = Smb2Header {
+            credit_charge: hdr.credit_charge,
+            status: STATUS_SUCCESS,
+            command: hdr.command,
+            credits,
+            flags: SMB2_FLAGS_SERVER_TO_REDIR,
+            next_command: 0,
+            message_id: hdr.message_id,
+            tree_id: hdr.tree_id,
+            session_id: hdr.session_id,
+            signature: [0u8; 16],
+        };
+        let mut pdu = Vec::with_capacity(80 + read_len);
+        pdu.extend_from_slice(&serialize_smb2_header(&resp_hdr));
+        pdu.extend_from_slice(&17u16.to_le_bytes()); // StructureSize
+        pdu.push(80u8); // DataOffset
+        pdu.push(0u8); // Reserved
+        pdu.extend_from_slice(&0u32.to_le_bytes()); // DataLength placeholder
+        pdu.extend_from_slice(&0u32.to_le_bytes()); // DataRemaining
+        pdu.extend_from_slice(&0u32.to_le_bytes()); // Reserved2
+        pdu.resize(80 + read_len, 0u8);
+
+        let n = match pread_into(fd_state.fd.as_raw_fd(), req.offset, &mut pdu[80..]) {
+            Ok(n) => n,
             Err(e) => return build_error_pdu(hdr, io_err_to_status(&e), hdr.session_id, credits),
         };
-        if data.is_empty() && req.length > 0 {
+        if n == 0 && req.length > 0 {
             return build_error_pdu(hdr, STATUS_END_OF_FILE, hdr.session_id, credits);
         }
-        // 16-byte READ response header + data (DataOffset = 64 + 16 = 80).
-        let mut body = Vec::with_capacity(16 + data.len());
-        body.extend_from_slice(&17u16.to_le_bytes()); // StructureSize
-        body.push(80u8); // DataOffset
-        body.push(0u8); // Reserved
-        body.extend_from_slice(&(data.len() as u32).to_le_bytes()); // DataLength
-        body.extend_from_slice(&0u32.to_le_bytes()); // DataRemaining
-        body.extend_from_slice(&0u32.to_le_bytes()); // Reserved2
-        body.extend_from_slice(&data);
-        build_pdu(hdr, STATUS_SUCCESS, credits, hdr.session_id, hdr.tree_id, &body)
+        pdu.truncate(80 + n);
+        pdu[68..72].copy_from_slice(&(n as u32).to_le_bytes());
+        pdu
     }
 
     fn handle_write(
@@ -1404,7 +1438,7 @@ impl Connection {
         credits: u16,
         related: Option<(u64, u64)>,
     ) -> Vec<u8> {
-        let req = match parse_write_req(cmd_bytes) {
+        let req = match parse_write_req_meta(cmd_bytes) {
             Ok(r) => r,
             Err(_) => return build_error_pdu(hdr, STATUS_INVALID_PARAMETER, hdr.session_id, credits),
         };
@@ -1423,7 +1457,8 @@ impl Connection {
             Some(f) => f,
             None => return build_error_pdu(hdr, STATUS_INVALID_HANDLE, hdr.session_id, credits),
         };
-        let written = match pwrite_at(fd_state.fd.as_raw_fd(), req.offset, &req.data) {
+        let data = &cmd_bytes[req.data_offset..req.data_offset + req.data_len];
+        let written = match pwrite_at(fd_state.fd.as_raw_fd(), req.offset, data) {
             Ok(n) => n,
             Err(e) => return build_error_pdu(hdr, io_err_to_status(&e), hdr.session_id, credits),
         };
@@ -1824,6 +1859,35 @@ impl Connection {
             &serialize_set_info_body(),
         )
     }
+}
+
+fn write_all_vectored(stream: &mut TcpStream, hdr: &[u8; 4], payload: &[u8]) -> io::Result<()> {
+    let mut h_off = 0usize;
+    let mut p_off = 0usize;
+    while h_off < hdr.len() || p_off < payload.len() {
+        let mut slices = [IoSlice::new(&[]), IoSlice::new(&[])];
+        let mut count = 0;
+        if h_off < hdr.len() {
+            slices[count] = IoSlice::new(&hdr[h_off..]);
+            count += 1;
+        }
+        if p_off < payload.len() {
+            slices[count] = IoSlice::new(&payload[p_off..]);
+            count += 1;
+        }
+        let n = stream.write_vectored(&slices[..count])?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "write_vectored returned 0"));
+        }
+        let h_rem = hdr.len() - h_off;
+        if n <= h_rem {
+            h_off += n;
+        } else {
+            h_off = hdr.len();
+            p_off += n - h_rem;
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
