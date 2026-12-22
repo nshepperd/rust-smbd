@@ -1,0 +1,6 @@
+/target
+/.Trash-*
+Cargo.lock
+*.swp
+*.swo
+.DS_Store

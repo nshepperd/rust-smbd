@@ -1,0 +1,37 @@
+# rust-smbd configuration for dantalion (/data share)
+# Generate an NT password hash with:
+#   rust-smbd hash-password
+
+[server]
+name = "dantalion"
+workgroup = "WORKGROUP"
+# Bind to dantalion's LAN IP (or 0.0.0.0:445; hosts_allow restricts clients at accept time).
+listen = ["0.0.0.0:445"]
+hosts_allow = ["192.168.1.0/24", "192.168.100.0/24", "127.0.0.0/8"]
+# When false, authenticated sessions require SMB 3.1.1 AES-128-CMAC signing and allow encryption.
+# Set to true to mandate AES-128-GCM/CCM encryption on every authenticated session (mount with `seal`).
+require_encryption = false
+max_connections = 64
+
+# Example authenticated user (replace nt_hash with output of `rust-smbd hash-password`):
+# [[users]]
+# username = "em"
+# nt_hash = "00000000000000000000000000000000"
+
+[[shares]]
+name = "data"
+comment = "data"
+path = "/data"
+read_only = false
+
+# Guest access policy (formally verified in smbd-core::policy):
+#   "disabled"  - reject all guest connections
+#   "read_only" - guests may read anywhere in /data, never write/create/delete/rename
+#   "scoped"    - guests may read within guest_read_prefixes (or all if guest_read_all = true)
+#                 and may write/create/delete/rename ONLY inside guest_write_prefixes
+guest_mode = "read_only"
+guest_read_all = true
+guest_read_prefixes = []
+# Example for scoped guest writes (change guest_mode = "scoped" to enable):
+# guest_write_prefixes = ["incoming"]
+guest_write_prefixes = []

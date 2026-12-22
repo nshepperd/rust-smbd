@@ -1,0 +1,28 @@
+[package]
+name = "rust-smbd"
+version = "0.1.0"
+edition = "2021"
+description = "Formally verified SMB 3.1.1 file server for dantalion /data"
+
+[[bin]]
+name = "rust-smbd"
+path = "src/main.rs"
+
+[dependencies]
+smbd-core = { path = "../smbd-core" }
+aes = "0.8"
+aes-gcm = "0.10"
+ccm = "0.5"
+cmac = "0.7"
+env_logger = "0.11"
+hex = "0.4"
+hmac = "0.12"
+libc = "0.2"
+log = "0.4"
+md-5 = "0.10"
+md4 = "0.10"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+subtle = "2.6"
+toml = "0.8"

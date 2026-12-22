@@ -1,0 +1,6 @@
+[workspace]
+members = [
+    "crates/smbd-core",
+    "crates/smbd-server",
+]
+resolver = "2"
