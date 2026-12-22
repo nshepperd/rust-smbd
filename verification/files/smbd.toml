@@ -1,0 +1,15 @@
+[server]
+name = "victim"
+workgroup = "WORKGROUP"
+listen = ["0.0.0.0:445"]
+hosts_allow = ["10.0.2.0/24"]
+require_encryption = false
+max_connections = 64
+
+[[shares]]
+name = "public"
+comment = "shared files"
+path = "/srv/public"
+read_only = true
+guest_mode = "read_only"
+guest_read_all = true

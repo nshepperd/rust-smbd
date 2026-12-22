@@ -1,0 +1,24 @@
+#!/bin/busybox sh
+/bin/busybox mkdir -p /bin /sbin /proc /sys /dev /tmp /var
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs dev /dev
+
+# load NIC drivers (Alpine virt kernel has them as modules)
+insmod /lib/modules/failover.ko
+insmod /lib/modules/net_failover.ko
+insmod /lib/modules/virtio_net.ko
+
+# slirp static config: guest 10.0.2.15, gateway/host 10.0.2.2
+ip link set lo up
+ip link set eth0 up
+ip addr add 10.0.2.15/24 dev eth0
+ip route add default via 10.0.2.2
+
+echo "[victim] starting rust-smbd..."
+/rust-smbd serve /smbd.toml > /var/smbd.log 2>&1 &
+
+echo "[victim] up. flag is in /root/flag.txt (not in the share)."
+exec /bin/sh
