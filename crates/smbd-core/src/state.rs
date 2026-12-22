@@ -417,6 +417,62 @@ impl ConnState {
         Ok(())
     }
 
+    /// Removes an `InProgress` session (e.g. after a failed NTLMv2 login) so failed logins
+    /// cannot exhaust `MAX_SESSIONS_PER_CONN`. Never removes an `Active` session.
+    pub fn abort_in_progress_session(&mut self, session_id: u64)
+        requires
+            old(self).well_formed(),
+        ensures
+            final(self).well_formed(),
+    {
+        let mut new_sessions: Vec<SessionEntry> = Vec::new();
+        let mut s: usize = 0;
+        while s < self.sessions.len()
+            invariant
+                0 <= s <= self.sessions.len(),
+                new_sessions@.len() <= s,
+                self.well_formed(),
+                forall|k: int|
+                    0 <= k < s && self.sessions@[k].state == SessionState::Active
+                        ==> has_active_session(new_sessions@, self.sessions@[k].session_id),
+            decreases self.sessions.len() - s,
+        {
+            let se = self.sessions[s];
+            let keep = match se.state {
+                SessionState::Active => true,
+                SessionState::InProgress => se.session_id != session_id,
+            };
+            if keep {
+                let ghost prev_s = new_sessions@;
+                new_sessions.push(se);
+                assert forall|k: int|
+                    0 <= k < s && self.sessions@[k].state == SessionState::Active
+                    implies has_active_session(new_sessions@, self.sessions@[k].session_id) by {
+                    assert(has_active_session(prev_s, self.sessions@[k].session_id));
+                    let idx = choose|m: int|
+                        0 <= m < prev_s.len()
+                            && prev_s[m].session_id == self.sessions@[k].session_id
+                            && prev_s[m].state == SessionState::Active;
+                    assert(new_sessions@[idx] == prev_s[idx]);
+                }
+                assert(new_sessions@[new_sessions@.len() - 1] == se);
+            }
+            s += 1;
+        }
+        assert forall|k: int|
+            0 <= k < self.trees@.len() implies has_active_session(
+            new_sessions@,
+            (#[trigger] self.trees@[k]).session_id,
+        ) by {
+            let idx = choose|m: int|
+                0 <= m < self.sessions@.len()
+                    && self.sessions@[m].session_id == self.trees@[k].session_id
+                    && self.sessions@[m].state == SessionState::Active;
+            assert(self.sessions@[idx].state == SessionState::Active);
+        }
+        self.sessions = new_sessions;
+    }
+
     /// Verifies that `session_id` is `Active` and satisfies SMB 3.1.1 transport protection.
     ///
     /// Proved theorem: for any `Authenticated` session, `check_transport_security` returns `Ok`

@@ -1,15 +1,10 @@
-mod config;
-mod crypto;
-mod fs_bridge;
-mod server;
-
 use std::env;
 use std::fs;
 use std::io::{self, Read};
 use std::process;
 
-use config::{compute_nt_hash, RuntimeConfig};
-use server::{run_server, ServerState};
+use rust_smbd::config::{compute_nt_hash, RuntimeConfig};
+use rust_smbd::server::{run_server, ServerState};
 
 fn print_usage() {
     eprintln!("Usage:");

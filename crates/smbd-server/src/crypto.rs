@@ -459,6 +459,9 @@ pub fn build_ntlm_challenge(
 
 /// RC4 stream cipher used solely by NTLMv2 `NEGOTIATE_KEY_EXCH` to unwrap `ExportedSessionKey`.
 fn rc4_crypt(key: &[u8], data: &[u8]) -> Vec<u8> {
+    if key.is_empty() {
+        return data.to_vec();
+    }
     let mut s = [0u8; 256];
     for (i, slot) in s.iter_mut().enumerate() {
         *slot = i as u8;

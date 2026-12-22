@@ -52,12 +52,25 @@ pub fn unix_to_filetime(secs: i64, nanos: i64) -> u64 {
 }
 
 pub fn filetime_to_timespec(ft: u64) -> libc::timespec {
-    let total_100ns = ft as i64;
-    let secs_since_1601 = total_100ns / 10_000_000;
-    let rem_100ns = total_100ns % 10_000_000;
+    let min_ft = (FILETIME_UNIX_DIFF_SECS as u64).saturating_mul(10_000_000);
+    if ft < min_ft {
+        return libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        };
+    }
+    let since_unix_100ns = ft - min_ft;
+    let secs = since_unix_100ns / 10_000_000;
+    let rem_100ns = since_unix_100ns % 10_000_000;
+    if secs > i64::MAX as u64 {
+        return libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        };
+    }
     libc::timespec {
-        tv_sec: secs_since_1601 - FILETIME_UNIX_DIFF_SECS,
-        tv_nsec: rem_100ns * 100,
+        tv_sec: secs as i64,
+        tv_nsec: (rem_100ns * 100) as i64,
     }
 }
 

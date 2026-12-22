@@ -21,18 +21,19 @@ use smbd_core::wire::{
     serialize_error_body, serialize_set_info_body, serialize_smb2_header, Smb2Header,
 };
 use smbd_core::{
-    DELETE_ACCESS, READ_ONLY_ACCESS_MASK, READ_WRITE_ACCESS_MASK, SMB2_CANCEL, SMB2_CHANGE_NOTIFY,
-    SMB2_CLOSE, SMB2_CREATE, SMB2_DIALECT_311, SMB2_ECHO, SMB2_FLAGS_RELATED_OPERATIONS,
-    SMB2_FLAGS_SERVER_TO_REDIR, SMB2_FLAGS_SIGNED, SMB2_FLUSH, SMB2_IOCTL, SMB2_LOCK, SMB2_LOGOFF,
-    SMB2_NEGOTIATE, SMB2_QUERY_DIRECTORY, SMB2_QUERY_INFO, SMB2_READ, SMB2_SESSION_SETUP,
-    SMB2_SET_INFO, SMB2_TRANSFORM_MAGIC, SMB2_TREE_CONNECT, SMB2_TREE_DISCONNECT, SMB2_WRITE,
-    STATUS_ACCESS_DENIED, STATUS_BAD_NETWORK_NAME, STATUS_BUFFER_TOO_SMALL,
-    STATUS_DIRECTORY_NOT_EMPTY, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
-    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
-    STATUS_LOGON_FAILURE, STATUS_MORE_PROCESSING_REQUIRED, STATUS_NETWORK_NAME_DELETED,
-    STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED, STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE,
-    STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND,
-    STATUS_OBJECT_PATH_NOT_FOUND, STATUS_SUCCESS, STATUS_USER_SESSION_DELETED, WRITE_ACCESS_BITS,
+    DELETE_ACCESS, MAX_SMB_MESSAGE_LEN, READ_ONLY_ACCESS_MASK, READ_WRITE_ACCESS_MASK, SMB2_CANCEL,
+    SMB2_CHANGE_NOTIFY, SMB2_CLOSE, SMB2_CREATE, SMB2_DIALECT_311, SMB2_ECHO,
+    SMB2_FLAGS_RELATED_OPERATIONS, SMB2_FLAGS_SERVER_TO_REDIR, SMB2_FLAGS_SIGNED, SMB2_FLUSH,
+    SMB2_IOCTL, SMB2_LOCK, SMB2_LOGOFF, SMB2_NEGOTIATE, SMB2_QUERY_DIRECTORY, SMB2_QUERY_INFO,
+    SMB2_READ, SMB2_SESSION_SETUP, SMB2_SET_INFO, SMB2_TRANSFORM_MAGIC, SMB2_TREE_CONNECT,
+    SMB2_TREE_DISCONNECT, SMB2_WRITE, STATUS_ACCESS_DENIED, STATUS_BAD_NETWORK_NAME,
+    STATUS_BUFFER_TOO_SMALL, STATUS_DIRECTORY_NOT_EMPTY, STATUS_END_OF_FILE,
+    STATUS_FILE_IS_A_DIRECTORY, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_HANDLE,
+    STATUS_INVALID_PARAMETER, STATUS_LOGON_FAILURE, STATUS_MORE_PROCESSING_REQUIRED,
+    STATUS_NETWORK_NAME_DELETED, STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED,
+    STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE, STATUS_OBJECT_NAME_COLLISION,
+    STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+    STATUS_SUCCESS, STATUS_USER_SESSION_DELETED, WRITE_ACCESS_BITS,
 };
 
 use crate::config::{RuntimeConfig, ShareRuntime};
@@ -164,6 +165,7 @@ struct OpenFdState {
 }
 
 const IPC_SHARE_ID: u32 = 0xFFFF_FFFF;
+const MAX_COMPOUND_COMMANDS: usize = 16;
 
 struct Connection {
     stream: TcpStream,
@@ -250,12 +252,16 @@ impl Connection {
                 };
 
             // Process single or compound SMB2 requests.
-            let resp_buf = self.handle_compound(&payload, was_encrypted, enc_session_id)?;
+            let (resp_buf, logged_off) =
+                self.handle_compound(&payload, was_encrypted, enc_session_id)?;
             if resp_buf.is_empty() {
+                for sid in logged_off {
+                    self.sessions_crypto.remove(&sid);
+                }
                 continue;
             }
 
-            // Encrypt response if request was encrypted or session requires encryption.
+            // Encrypt response if request was encrypted.
             let final_frame = if let Some(sid) = enc_session_id {
                 if let Some(keys) = self.sessions_crypto.get(&sid).and_then(|s| s.keys.as_ref()) {
                     encrypt_smb3_message(&keys.encryption_key, self.cipher_id, sid, &resp_buf)
@@ -266,6 +272,16 @@ impl Connection {
             } else {
                 resp_buf
             };
+
+            // Purge crypto keys of any sessions logged off in this frame.
+            for sid in logged_off {
+                self.sessions_crypto.remove(&sid);
+            }
+
+            if final_frame.len() > MAX_SMB_MESSAGE_LEN as usize {
+                warn!("{}: response exceeded MAX_SMB_MESSAGE_LEN, closing connection", self.peer);
+                return Ok(());
+            }
 
             let nb_out = encode_netbios_len(final_frame.len() as u32);
             self.stream.write_all(&nb_out)?;
@@ -279,20 +295,27 @@ impl Connection {
         buf: &[u8],
         was_encrypted: bool,
         enc_session_id: Option<u64>,
-    ) -> io::Result<Vec<u8>> {
+    ) -> io::Result<(Vec<u8>, Vec<u64>)> {
         let mut offset = 0usize;
         let mut responses: Vec<(Vec<u8>, Option<u64>, bool)> = Vec::new();
+        let mut logged_off: Vec<u64> = Vec::new();
         let mut related_file_id: Option<(u64, u64)> = None;
         let mut related_session_id: u64 = 0;
         let mut related_tree_id: u32 = 0;
+        let mut cmd_count = 0usize;
 
         while offset < buf.len() {
+            cmd_count += 1;
+            if cmd_count > MAX_COMPOUND_COMMANDS {
+                warn!("{}: compound chain exceeded {MAX_COMPOUND_COMMANDS} commands", self.peer);
+                return Ok((Vec::new(), logged_off));
+            }
             let slice = &buf[offset..];
             let hdr = match parse_smb2_header(slice) {
                 Ok(h) => h,
                 Err(e) => {
                     warn!("{}: invalid SMB2 header at offset {offset}: {e:?}", self.peer);
-                    return Ok(Vec::new());
+                    return Ok((Vec::new(), logged_off));
                 }
             };
             let next_cmd = hdr.next_command as usize;
@@ -301,7 +324,7 @@ impl Connection {
             } else {
                 if next_cmd < 64 || next_cmd > slice.len() {
                     warn!("{}: invalid NextCommand {next_cmd}", self.peer);
-                    return Ok(Vec::new());
+                    return Ok((Vec::new(), logged_off));
                 }
                 next_cmd
             };
@@ -329,7 +352,7 @@ impl Connection {
             if let Some(esid) = enc_session_id {
                 if eff_hdr.session_id != esid {
                     warn!("{}: inner SessionId mismatch with TransformHeader", self.peer);
-                    return Ok(Vec::new());
+                    return Ok((Vec::new(), logged_off));
                 }
             }
 
@@ -349,8 +372,16 @@ impl Connection {
                 false
             };
 
-            let (resp_bytes, sign_sid, should_sign) =
-                self.dispatch_command(&eff_hdr, cmd_bytes, was_encrypted, was_signed, &mut related_file_id);
+            let (resp_bytes, sign_sid, should_sign, did_logoff) = self.dispatch_command(
+                &eff_hdr,
+                cmd_bytes,
+                was_encrypted,
+                was_signed,
+                &mut related_file_id,
+            );
+            if did_logoff {
+                logged_off.push(eff_hdr.session_id);
+            }
 
             if !resp_bytes.is_empty() {
                 responses.push((resp_bytes, sign_sid, should_sign && !was_encrypted));
@@ -380,9 +411,13 @@ impl Connection {
                     }
                 }
             }
+            if combined.len().saturating_add(pdu.len()) > MAX_SMB_MESSAGE_LEN as usize {
+                warn!("{}: compound response exceeded MAX_SMB_MESSAGE_LEN", self.peer);
+                return Ok((Vec::new(), logged_off));
+            }
             combined.extend_from_slice(&pdu);
         }
-        Ok(combined)
+        Ok((combined, logged_off))
     }
 
     fn dispatch_command(
@@ -392,10 +427,10 @@ impl Connection {
         was_encrypted: bool,
         was_signed: bool,
         related_file_id: &mut Option<(u64, u64)>,
-    ) -> (Vec<u8>, Option<u64>, bool) {
+    ) -> (Vec<u8>, Option<u64>, bool, bool) {
         // CANCEL has no response.
         if hdr.command == SMB2_CANCEL {
-            return (Vec::new(), None, false);
+            return (Vec::new(), None, false, false);
         }
 
         // Anti-replay and credit accounting (verified in smbd-core).
@@ -409,14 +444,21 @@ impl Connection {
                     build_error_pdu(hdr, state_err_to_status(e), 0, 1),
                     None,
                     false,
+                    false,
                 );
             }
         };
 
         match hdr.command {
-            SMB2_NEGOTIATE => (self.handle_negotiate(hdr, cmd_bytes, granted_credits), None, false),
+            SMB2_NEGOTIATE => (
+                self.handle_negotiate(hdr, cmd_bytes, granted_credits),
+                None,
+                false,
+                false,
+            ),
             SMB2_SESSION_SETUP => {
-                self.handle_session_setup(hdr, cmd_bytes, granted_credits)
+                let (p, s, b) = self.handle_session_setup(hdr, cmd_bytes, granted_credits);
+                (p, s, b, false)
             }
             SMB2_ECHO => {
                 let pdu = build_pdu(
@@ -428,18 +470,18 @@ impl Connection {
                     &serialize_empty_4byte_body(),
                 );
                 let sign = self.should_sign_session(hdr.session_id);
-                (pdu, Some(hdr.session_id), sign)
+                (pdu, Some(hdr.session_id), sign, false)
             }
             SMB2_LOGOFF => {
-                let status = match self
+                let (status, did_logoff) = match self
                     .state
                     .logoff_session(hdr.session_id, was_encrypted, was_signed)
                 {
                     Ok(()) => {
                         self.cleanup_orphaned_fds();
-                        STATUS_SUCCESS
+                        (STATUS_SUCCESS, true)
                     }
-                    Err(e) => state_err_to_status(e),
+                    Err(e) => (state_err_to_status(e), false),
                 };
                 let sign = self.should_sign_session(hdr.session_id);
                 let pdu = if status == STATUS_SUCCESS {
@@ -454,8 +496,7 @@ impl Connection {
                 } else {
                     build_error_pdu(hdr, status, hdr.session_id, granted_credits)
                 };
-                // Keep crypto keys long enough to sign the LOGOFF response, then drop on next step.
-                (pdu, Some(hdr.session_id), sign)
+                (pdu, Some(hdr.session_id), sign, did_logoff)
             }
             SMB2_TREE_CONNECT => {
                 let sign = self.should_sign_session(hdr.session_id);
@@ -466,7 +507,7 @@ impl Connection {
                     was_signed,
                     granted_credits,
                 );
-                (pdu, Some(hdr.session_id), sign)
+                (pdu, Some(hdr.session_id), sign, false)
             }
             SMB2_TREE_DISCONNECT => {
                 let sign = self.should_sign_session(hdr.session_id);
@@ -494,7 +535,7 @@ impl Connection {
                         granted_credits,
                     ),
                 };
-                (pdu, Some(hdr.session_id), sign)
+                (pdu, Some(hdr.session_id), sign, false)
             }
             SMB2_CREATE => {
                 let sign = self.should_sign_session(hdr.session_id);
@@ -506,7 +547,7 @@ impl Connection {
                     granted_credits,
                     related_file_id,
                 );
-                (pdu, Some(hdr.session_id), sign)
+                (pdu, Some(hdr.session_id), sign, false)
             }
             SMB2_CLOSE => {
                 let sign = self.should_sign_session(hdr.session_id);
@@ -518,7 +559,7 @@ impl Connection {
                     granted_credits,
                     *related_file_id,
                 );
-                (pdu, Some(hdr.session_id), sign)
+                (pdu, Some(hdr.session_id), sign, false)
             }
             SMB2_FLUSH => {
                 let sign = self.should_sign_session(hdr.session_id);
@@ -530,7 +571,7 @@ impl Connection {
                     granted_credits,
                     *related_file_id,
                 );
-                (pdu, Some(hdr.session_id), sign)
+                (pdu, Some(hdr.session_id), sign, false)
             }
             SMB2_READ => {
                 let sign = self.should_sign_session(hdr.session_id);
@@ -542,7 +583,7 @@ impl Connection {
                     granted_credits,
                     *related_file_id,
                 );
-                (pdu, Some(hdr.session_id), sign)
+                (pdu, Some(hdr.session_id), sign, false)
             }
             SMB2_WRITE => {
                 let sign = self.should_sign_session(hdr.session_id);
@@ -554,7 +595,7 @@ impl Connection {
                     granted_credits,
                     *related_file_id,
                 );
-                (pdu, Some(hdr.session_id), sign)
+                (pdu, Some(hdr.session_id), sign, false)
             }
             SMB2_QUERY_DIRECTORY => {
                 let sign = self.should_sign_session(hdr.session_id);
@@ -566,7 +607,7 @@ impl Connection {
                     granted_credits,
                     *related_file_id,
                 );
-                (pdu, Some(hdr.session_id), sign)
+                (pdu, Some(hdr.session_id), sign, false)
             }
             SMB2_QUERY_INFO => {
                 let sign = self.should_sign_session(hdr.session_id);
@@ -578,7 +619,7 @@ impl Connection {
                     granted_credits,
                     *related_file_id,
                 );
-                (pdu, Some(hdr.session_id), sign)
+                (pdu, Some(hdr.session_id), sign, false)
             }
             SMB2_SET_INFO => {
                 let sign = self.should_sign_session(hdr.session_id);
@@ -590,38 +631,64 @@ impl Connection {
                     granted_credits,
                     *related_file_id,
                 );
-                (pdu, Some(hdr.session_id), sign)
+                (pdu, Some(hdr.session_id), sign, false)
             }
             SMB2_LOCK => {
                 let sign = self.should_sign_session(hdr.session_id);
-                let pdu = build_pdu(
-                    hdr,
-                    STATUS_SUCCESS,
-                    granted_credits,
+                let pdu = match self.state.check_transport_security(
                     hdr.session_id,
-                    hdr.tree_id,
-                    &serialize_empty_4byte_body(),
-                );
-                (pdu, Some(hdr.session_id), sign)
+                    was_encrypted,
+                    was_signed,
+                ) {
+                    Ok(_) => build_pdu(
+                        hdr,
+                        STATUS_SUCCESS,
+                        granted_credits,
+                        hdr.session_id,
+                        hdr.tree_id,
+                        &serialize_empty_4byte_body(),
+                    ),
+                    Err(e) => build_error_pdu(
+                        hdr,
+                        state_err_to_status(e),
+                        hdr.session_id,
+                        granted_credits,
+                    ),
+                };
+                (pdu, Some(hdr.session_id), sign, false)
             }
             SMB2_IOCTL => {
                 let sign = self.should_sign_session(hdr.session_id);
                 let _ = parse_ioctl_req(cmd_bytes);
-                let pdu =
-                    build_error_pdu(hdr, STATUS_NOT_SUPPORTED, hdr.session_id, granted_credits);
-                (pdu, Some(hdr.session_id), sign)
+                let status = match self.state.check_transport_security(
+                    hdr.session_id,
+                    was_encrypted,
+                    was_signed,
+                ) {
+                    Ok(_) => STATUS_NOT_SUPPORTED,
+                    Err(e) => state_err_to_status(e),
+                };
+                let pdu = build_error_pdu(hdr, status, hdr.session_id, granted_credits);
+                (pdu, Some(hdr.session_id), sign, false)
             }
             SMB2_CHANGE_NOTIFY => {
                 let sign = self.should_sign_session(hdr.session_id);
-                let pdu =
-                    build_error_pdu(hdr, STATUS_NOT_SUPPORTED, hdr.session_id, granted_credits);
-                (pdu, Some(hdr.session_id), sign)
+                let status = match self.state.check_transport_security(
+                    hdr.session_id,
+                    was_encrypted,
+                    was_signed,
+                ) {
+                    Ok(_) => STATUS_NOT_SUPPORTED,
+                    Err(e) => state_err_to_status(e),
+                };
+                let pdu = build_error_pdu(hdr, status, hdr.session_id, granted_credits);
+                (pdu, Some(hdr.session_id), sign, false)
             }
             _ => {
                 let sign = self.should_sign_session(hdr.session_id);
                 let pdu =
                     build_error_pdu(hdr, STATUS_NOT_SUPPORTED, hdr.session_id, granted_credits);
-                (pdu, Some(hdr.session_id), sign)
+                (pdu, Some(hdr.session_id), sign, false)
             }
         }
     }
@@ -660,6 +727,9 @@ impl Connection {
             Ok(r) => r,
             Err(_) => return build_error_pdu(hdr, STATUS_INVALID_PARAMETER, 0, credits),
         };
+        if !req.supports_sha512_preauth {
+            return build_error_pdu(hdr, STATUS_INVALID_PARAMETER, 0, credits);
+        }
         let dialect = match self
             .state
             .negotiate(&req.dialects, self.server.config.require_encryption)
@@ -849,6 +919,8 @@ impl Connection {
                     Ok(o) => o,
                     Err(()) => {
                         warn!("{}: NTLMv2 authentication failed for session {sid}", self.peer);
+                        self.state.abort_in_progress_session(sid);
+                        self.sessions_crypto.remove(&sid);
                         return (
                             build_error_pdu(hdr, STATUS_LOGON_FAILURE, sid, credits),
                             None,
@@ -1052,6 +1124,8 @@ impl Connection {
         credits: u16,
         related_file_id: &mut Option<(u64, u64)>,
     ) -> Vec<u8> {
+        // Clear any prior compound file_id so a failed CREATE can never leak a stale handle.
+        *related_file_id = None;
         let req = match parse_create_req(cmd_bytes) {
             Ok(r) => r,
             Err(_) => return build_error_pdu(hdr, STATUS_INVALID_PARAMETER, hdr.session_id, credits),
@@ -1639,7 +1713,7 @@ impl Connection {
                 }
                 let replace_if_exists = req.buffer[0] != 0;
                 let name_len = u32::from_le_bytes(req.buffer[16..20].try_into().unwrap()) as usize;
-                if 20 + name_len > req.buffer.len() {
+                if name_len.checked_add(20).map_or(true, |end| end > req.buffer.len()) {
                     return build_error_pdu(hdr, STATUS_INVALID_PARAMETER, hdr.session_id, credits);
                 }
                 let dst_path = match parse_smb_utf16_path(&req.buffer[20..20 + name_len]) {
@@ -1842,6 +1916,9 @@ fn decode_utf16le_lossy(b: &[u8]) -> String {
 fn wildcard_match(pattern: &str, text: &str) -> bool {
     if pattern.is_empty() || pattern == "*" || pattern == "*.*" {
         return true;
+    }
+    if pattern.len() > 255 {
+        return false;
     }
     let p: Vec<char> = pattern.to_lowercase().chars().collect();
     let t: Vec<char> = text.to_lowercase().chars().collect();
