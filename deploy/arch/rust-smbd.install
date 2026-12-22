@@ -4,8 +4,8 @@ post_install() {
   1. Generate an NT password hash for each user:
        rust-smbd hash-password
   2. Edit /etc/rust-smbd/config.toml (set listen IP, users, and share/guest policy).
-     Ensure the service user/group (default: em:data) can read /etc/rust-smbd/config.toml:
-       sudo chgrp data /etc/rust-smbd /etc/rust-smbd/config.toml
+     Ensure the service user/group (default: em:ml) can read /etc/rust-smbd/config.toml:
+       sudo chgrp ml /etc/rust-smbd /etc/rust-smbd/config.toml
   3. Stop legacy Samba (if running) and enable rust-smbd:
        sudo systemctl disable --now smb.service nmb.service
        sudo systemctl enable --now rust-smbd.service

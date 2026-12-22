@@ -6,7 +6,7 @@ Wants=network-online.target tailscaled.service
 [Service]
 Type=simple
 User=em
-Group=data
+Group=ml
 ExecStart=/usr/bin/rust-smbd serve /etc/rust-smbd/config.toml
 Restart=on-failure
 RestartSec=3
